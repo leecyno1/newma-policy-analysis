@@ -1,0 +1,10 @@
+[
+  {
+    "id": "rsshub-policy",
+    "upstream": "https://github.com/DIYgod/RSSHub.git",
+    "revision": "986552fea771967a873aecdee366d7872b35cf89",
+    "license": "AGPL-3.0",
+    "nativeBaseMerged": true,
+    "overlay": "bundled-runtimes/rsshub-policy"
+  }
+]

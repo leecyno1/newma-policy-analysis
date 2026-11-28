@@ -7,11 +7,22 @@ export function withinPolicyWindow(event: PolicyEvent, today: string, days: numb
 }
 
 export function sourceCoverage(source: PolicySource, events: PolicyEvent[]) {
-  const hostname = new URL(source.url).hostname.replace(/^www\./, "");
+  const hostname = policyHost(source.url);
+  if (!hostname) return { discovered: 0, readable: 0 };
   const records = events.filter((event) => {
     if (event.status !== "published") return false;
-    const host = new URL(event.sourceUrl).hostname.replace(/^www\./, "");
-    return host === hostname || host.endsWith(`.${hostname}`);
+    const host = policyHost(event.sourceUrl);
+    // gov.cn is shared by many ministries; its subdomains are not all gov.cn coverage.
+    return host === hostname || (hostname !== "gov.cn" && !!host && host.endsWith(`.${hostname}`));
   });
   return { discovered: records.length, readable: records.filter((event) => event.documentEvidence?.status === "available").length };
+}
+
+function policyHost(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.hostname.replace(/^www\./, "") : null;
+  } catch {
+    return null;
+  }
 }

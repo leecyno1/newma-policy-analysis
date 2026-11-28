@@ -8,6 +8,9 @@ process.env.CACHE_EXPIRE = '1';
 process.env.CACHE_CONTENT_EXPIRE = '2';
 
 const parser = new Parser();
+// Redis integration tests require an explicitly selected disposable instance.
+// Never fall through to the developer's default local Redis.
+const testRedisUrl = process.env.POLICY_TEST_REDIS_URL;
 
 afterEach(() => {
     vi.resetModules();
@@ -81,61 +84,67 @@ describe('cache', () => {
         expect(parsed6.items[0].content).toBe('1 0');
     }, 10000);
 
-    it('redis', async () => {
+    it.skipIf(!testRedisUrl)(
+        'redis',
+        async () => {
+            process.env.CACHE_TYPE = 'redis';
+            process.env.REDIS_URL = testRedisUrl;
+            const app = (await import('@/app')).default;
+
+            await wait(500);
+            const response1 = await app.request('/test/cache');
+            const response2 = await app.request('/test/cache');
+
+            const parsed1 = await parser.parseString(await response1.text());
+            const parsed2 = await parser.parseString(await response2.text());
+
+            delete parsed1.lastBuildDate;
+            delete parsed2.lastBuildDate;
+            delete parsed1.feedUrl;
+            delete parsed2.feedUrl;
+            delete parsed1.paginationLinks;
+            delete parsed2.paginationLinks;
+            expect(parsed2).toMatchObject(parsed1);
+
+            expect(response2.status).toBe(200);
+            expect(response2.headers.get('rsshub-cache-status')).toBe('HIT');
+
+            expect(parsed1.ttl).toEqual('1');
+
+            await wait(1 * 1000 + 100);
+            const response3 = await app.request('/test/cache');
+            expect(response3.headers).not.toHaveProperty('rsshub-cache-status');
+            const parsed3 = await parser.parseString(await response3.text());
+
+            await wait(2 * 1000 + 100);
+            const response4 = await app.request('/test/cache');
+            const parsed4 = await parser.parseString(await response4.text());
+
+            expect(parsed1.items[0].content).toBe('Cache1');
+            expect(parsed2.items[0].content).toBe('Cache1');
+            expect(parsed3.items[0].content).toBe('Cache1');
+            expect(parsed4.items[0].content).toBe('Cache2');
+
+            await app.request('/test/refreshCache');
+            await wait(1 * 1000 + 100);
+            const response5 = await app.request('/test/refreshCache');
+            const parsed5 = await parser.parseString(await response5.text());
+            await wait(1 * 1000 + 100);
+            const response6 = await app.request('/test/refreshCache');
+            const parsed6 = await parser.parseString(await response6.text());
+
+            expect(parsed5.items[0].content).toBe('1 1');
+            expect(parsed6.items[0].content).toBe('1 0');
+
+            const cache = (await import('@/utils/cache')).default;
+            await cache.clients.redisClient!.quit();
+        },
+        10000
+    );
+
+    it.skipIf(!testRedisUrl)('redis with quit', async () => {
         process.env.CACHE_TYPE = 'redis';
-        const app = (await import('@/app')).default;
-
-        await wait(500);
-        const response1 = await app.request('/test/cache');
-        const response2 = await app.request('/test/cache');
-
-        const parsed1 = await parser.parseString(await response1.text());
-        const parsed2 = await parser.parseString(await response2.text());
-
-        delete parsed1.lastBuildDate;
-        delete parsed2.lastBuildDate;
-        delete parsed1.feedUrl;
-        delete parsed2.feedUrl;
-        delete parsed1.paginationLinks;
-        delete parsed2.paginationLinks;
-        expect(parsed2).toMatchObject(parsed1);
-
-        expect(response2.status).toBe(200);
-        expect(response2.headers.get('rsshub-cache-status')).toBe('HIT');
-
-        expect(parsed1.ttl).toEqual('1');
-
-        await wait(1 * 1000 + 100);
-        const response3 = await app.request('/test/cache');
-        expect(response3.headers).not.toHaveProperty('rsshub-cache-status');
-        const parsed3 = await parser.parseString(await response3.text());
-
-        await wait(2 * 1000 + 100);
-        const response4 = await app.request('/test/cache');
-        const parsed4 = await parser.parseString(await response4.text());
-
-        expect(parsed1.items[0].content).toBe('Cache1');
-        expect(parsed2.items[0].content).toBe('Cache1');
-        expect(parsed3.items[0].content).toBe('Cache1');
-        expect(parsed4.items[0].content).toBe('Cache2');
-
-        await app.request('/test/refreshCache');
-        await wait(1 * 1000 + 100);
-        const response5 = await app.request('/test/refreshCache');
-        const parsed5 = await parser.parseString(await response5.text());
-        await wait(1 * 1000 + 100);
-        const response6 = await app.request('/test/refreshCache');
-        const parsed6 = await parser.parseString(await response6.text());
-
-        expect(parsed5.items[0].content).toBe('1 1');
-        expect(parsed6.items[0].content).toBe('1 0');
-
-        const cache = (await import('@/utils/cache')).default;
-        await cache.clients.redisClient!.quit();
-    }, 10000);
-
-    it('redis with quit', async () => {
-        process.env.CACHE_TYPE = 'redis';
+        process.env.REDIS_URL = testRedisUrl;
         const cache = (await import('@/utils/cache')).default;
         await cache.clients.redisClient!.quit();
         await noCacheTestFunc();
@@ -143,7 +152,7 @@ describe('cache', () => {
 
     it('redis with error', async () => {
         process.env.CACHE_TYPE = 'redis';
-        process.env.REDIS_URL = 'redis://wrongpath:6379';
+        process.env.REDIS_URL = 'redis://127.0.0.1:1';
         await noCacheTestFunc();
         const cache = (await import('@/utils/cache')).default;
         cache.clients.redisClient?.disconnect();

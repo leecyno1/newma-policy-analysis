@@ -7,12 +7,14 @@ import undici, { Request } from 'undici';
 import { config } from '@/config';
 import { generatedHeaders as HEADER_LIST, generateHeaders } from '@/utils/header-generator';
 import logger from '@/utils/logger';
+import { policyRequestBudget, waitWithSignal } from '@/utils/policy-request-budget';
 import proxy from '@/utils/proxy';
 
 const limiter = new RateLimiterMemory({
-    points: 10,
-    duration: 1,
-    execEvenly: true,
+    // One token per 100 ms preserves 10/s without stacking execEvenly delays
+    // in the serial queue when real timers wake slightly late.
+    points: 1,
+    duration: 0.1,
 });
 
 const limiterQueue = new RateLimiterQueue(limiter, {
@@ -29,8 +31,11 @@ export const useCustomHeader = (headers: Headers) => {
         });
 };
 
-const wrappedFetch: typeof undici.fetch = async (input: RequestInfo, init?: RequestInit & { headerGeneratorOptions?: Partial<HeaderGeneratorOptions> }) => {
-    const request = new Request(input, init);
+const wrappedFetch = async (input: RequestInfo, init?: RequestInit & { headerGeneratorOptions?: Partial<HeaderGeneratorOptions>; timeout?: number }) => {
+    const budget = policyRequestBudget.getStore();
+    const original = new Request(input, init);
+    const request = budget ? new Request(original, { signal: AbortSignal.any([original.signal, budget.signal]) }) : original;
+    request.signal.throwIfAborted();
     const options: RequestInit = {};
 
     logger.debug(`Outgoing request: ${request.method} ${request.url}`);
@@ -93,7 +98,13 @@ const wrappedFetch: typeof undici.fetch = async (input: RequestInfo, init?: Requ
         }
     }
 
-    await limiterQueue.removeTokens(1);
+    await waitWithSignal(limiterQueue.removeTokens(1, undefined, budget?.expiresUnixAt), request.signal);
+    request.signal.throwIfAborted();
+
+    // Start the upstream budget after admission, not while waiting in the queue.
+    // Keep the signal attached while the caller reads the response body.
+    const timeout = init?.timeout ?? config.requestTimeout;
+    options.signal = timeout > 0 ? AbortSignal.any([request.signal, AbortSignal.timeout(timeout)]) : request.signal;
 
     const maxRetries = proxy.multiProxy?.allProxies.length || 1;
 
@@ -101,6 +112,9 @@ const wrappedFetch: typeof undici.fetch = async (input: RequestInfo, init?: Requ
         try {
             return await undici.fetch(request, options);
         } catch (error) {
+            if (options.signal?.aborted) {
+                throw error;
+            }
             if (options.dispatcher && proxy.multiProxy && attempt < maxRetries - 1) {
                 const currentProxy = proxy.getCurrentProxy();
                 if (currentProxy) {

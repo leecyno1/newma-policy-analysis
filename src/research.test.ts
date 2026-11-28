@@ -19,3 +19,22 @@ it("source coverage counts saved bodies, not merely discovered titles", () => {
   ] as PolicyEvent[];
   expect(sourceCoverage(source, events)).toEqual({ discovered: 2, readable: 1 });
 });
+
+it("does not count other government agencies as China government website coverage", () => {
+  const source = { id: "gov", url: "https://www.gov.cn/zhengce/" } as PolicySource;
+  const events = [
+    { status: "published", sourceUrl: "https://www.gov.cn/zhengce/a", documentEvidence: { status: "available" } },
+    { status: "published", sourceUrl: "https://www.pbc.gov.cn/a", documentEvidence: { status: "available" } },
+    { status: "published", sourceUrl: "https://news.pbc.gov.cn/b", documentEvidence: null },
+    { status: "published", sourceUrl: "https://www.csrc.gov.cn/b", documentEvidence: null },
+  ] as PolicyEvent[];
+  expect(sourceCoverage(source, events)).toEqual({ discovered: 1, readable: 1 });
+  const pbc = { id: "pbc", url: "https://www.pbc.gov.cn/" } as PolicySource;
+  expect(sourceCoverage(pbc, events)).toEqual({ discovered: 2, readable: 1 });
+});
+
+it("ignores malformed source links instead of breaking the coverage panel", () => {
+  const source = { id: "gov", url: "https://www.gov.cn/zhengce/" } as PolicySource;
+  const events = [{ status: "published", sourceUrl: "not-a-url", documentEvidence: null }] as PolicyEvent[];
+  expect(sourceCoverage(source, events)).toEqual({ discovered: 0, readable: 0 });
+});

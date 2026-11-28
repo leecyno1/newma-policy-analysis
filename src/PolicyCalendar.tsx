@@ -29,7 +29,7 @@ export function PolicyCalendar({ month, today, basis, mode, entries, selectedId,
     </div>
     <div className="calendar-basis" aria-label="日期口径">{([ ["all", "全部日期"], ["publication", "发布记录"], ["effective", "明确施行"], ["window", "日程窗口"] ] as const).map(([key, label]) => <button type="button" aria-pressed={basis === key} onClick={() => onBasis(key)} key={key}>{label}</button>)}<span>{entries.length} 个日期节点</span></div>
     <p className="calendar-caveat">施行日来自已读取原文；预期窗口不是官方预约。未载入不代表没有政策。</p>
-    {mode === "month" ? <>
+    {mode === "month" ? <div className="calendar-month-scroll" tabIndex={0} role="region" aria-label="月历网格，可横向滚动">
       <div className="calendar-weekdays">{["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}</div>
       <div className="calendar-grid">{cells.map((day, i) => {
         const date = day ? `${month}-${String(day).padStart(2, "0")}` : "";
@@ -37,7 +37,7 @@ export function PolicyCalendar({ month, today, basis, mode, entries, selectedId,
           {day ? <time dateTime={date}>{day}</time> : null}{entries.filter((entry) => entry.date === date).map(renderEntry)}
         </div>;
       })}</div>
-    </> : <div className="calendar-agenda">{entries.map((entry) => <div key={entry.id}><time>{entry.date.slice(5)}</time>{renderEntry(entry)}</div>)}</div>}
+    </div> : <div className="calendar-agenda">{entries.map((entry) => <div key={entry.id}><time>{entry.date.slice(5)}</time>{renderEntry(entry)}</div>)}</div>}
     {!entries.length ? <div className="empty-state">本月暂无已载入的匹配日期；可切换月份或日期口径。</div> : null}
   </section>;
 }

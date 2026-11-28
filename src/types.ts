@@ -70,7 +70,7 @@ export interface PolicyDashboard {
   summary: { total: number; level3: number; upcoming: number; nextDate: string | null; lifecycle: Record<PolicyLifecycleStage, number> };
   assessment: Array<{ level: 1 | 2 | 3; label: string; definition: string }>;
   collector: {
-    foundation: string; revision: string; mode: string; status: string; note: string;
+    foundation: string; revision: string; mode: string; status: string; note: string; configured?: boolean;
     feeds: Array<{ sourceId: string; status: string; items: number; reason?: string; lastAttemptAt?: string; lastSuccessAt?: string | null }>;
     collectedAt?: string;
   };

@@ -6,6 +6,7 @@ import type { DataItem, Route } from '@/types';
 import cache from '@/utils/cache';
 import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
+import { markPartialPolicyFeed, readPolicyArticles } from '@/utils/policy-request-budget';
 import timezone from '@/utils/timezone';
 
 type Attachment = {
@@ -68,28 +69,22 @@ export const route: Route = {
 
 async function handler(ctx) {
     const limit = ctx.req.query('limit') ? Number.parseInt(ctx.req.query('limit')) : 15;
-    const rootUrl = 'http://www.stats.gov.cn';
-
-    const { headers } = await ofetch.raw(rootUrl);
-    const sid = headers
-        ?.getSetCookie()
-        .find((s) => s.startsWith('wzws_sessionid='))
-        ?.split(';', 1)[0] as string;
+    const rootUrl = 'https://www.stats.gov.cn';
 
     const { path = 'sj/zxfb' } = ctx.req.param();
     const pathname = `/${path}`;
     const currentUrl = `${rootUrl}${pathname.endsWith('/') ? pathname : pathname + '/'}`;
 
-    const response = await ofetch(currentUrl, {
-        headers: {
-            Cookie: sid,
-            Referer: currentUrl,
-        },
-    });
+    // The list response provides both content and any site session; no home-page round trip.
+    const { _data: response, headers } = await ofetch.raw(currentUrl, { headers: { Referer: rootUrl } });
+    const sid = headers
+        .getSetCookie()
+        .find((s) => s.startsWith('wzws_sessionid='))
+        ?.split(';', 1)[0];
 
     const $ = load(response);
 
-    let items = $($('a.pchide').length === 0 ? 'a[title]' : '.list-content a.pchide')
+    const items = $($('a.pchide').length === 0 ? 'a[title]' : '.list-content a.pchide')
         .slice(0, limit)
         .toArray()
         .map((item): DataItem => {
@@ -101,68 +96,67 @@ async function handler(ctx) {
             };
         });
 
-    items = await Promise.all(
-        items.map((item) =>
-            cache.tryGet(item.link!, async () => {
-                const detailResponse = await ofetch(item.link!, {
-                    headers: {
-                        Cookie: sid,
-                        Referer: rootUrl,
-                    },
-                });
+    const fetchItem = (item: DataItem) =>
+        cache.tryGet(item.link!, async () => {
+            const detailResponse = await ofetch(item.link!, {
+                headers: {
+                    ...(sid && new URL(item.link!).origin === rootUrl ? { Cookie: sid } : {}),
+                    Referer: rootUrl,
+                },
+            });
 
-                const content = load(detailResponse);
+            const content = load(detailResponse);
 
-                // articles from www.news.cn or www.gov.cn
+            // articles from www.news.cn or www.gov.cn
 
-                if (/news\.cn|www\.gov\.cn/.test(item.link!)) {
-                    if (content('.year').text()) {
-                        item.pubDate = timezone(parseDate(`${content('.year').text()}/${content('.day').text()} ${content('.time').text()}`, 'YYYY/MM/DD HH:mm:ss'), 8);
-                        item.author = content('.source')
-                            .text()
-                            .replace(/来源：/, '')
-                            .trim();
-                    } else {
-                        content('.pages_print').remove();
+            if (/news\.cn|www\.gov\.cn/.test(item.link!)) {
+                if (content('.year').text()) {
+                    item.pubDate = timezone(parseDate(`${content('.year').text()}/${content('.day').text()} ${content('.time').text()}`, 'YYYY/MM/DD HH:mm:ss'), 8);
+                    item.author = content('.source')
+                        .text()
+                        .replace(/来源：/, '')
+                        .trim();
+                } else {
+                    content('.pages_print').remove();
 
-                        const info = content('.info, .pages-date').text().split('来源：');
-                        item.pubDate = timezone(parseDate(info[0].trim()), 8);
-                        item.author = info.pop();
-                    }
-
-                    item.title ||= content('h1').first().text() || content('h2').first().text();
-                    item.description = content('#detail, .xlcontent, .pages_content').html();
-
-                    return item;
+                    const info = content('.info, .pages-date').text().split('来源：');
+                    item.pubDate = timezone(parseDate(info[0].trim()), 8);
+                    item.author = info.pop();
                 }
 
-                item.author = detailResponse.match(/来源：(.*?)</)?.[1]?.trim();
-
-                content('.pchide').remove();
-
-                item.title ||= content('div.detail-title h1').text();
-                item.pubDate = timezone(parseDate(content('div.detail-title-des h2 p, .info').first().text().trim()), 8);
-                item.description = renderDescription({
-                    description: (content('.TRS_Editor').html() || content('.TRS_UEDITOR').html()) ?? undefined,
-                    attachments: content('a[oldsrc]')
-                        .toArray()
-                        .map((a) => {
-                            const $a = $(a);
-                            return {
-                                link: new URL($a.attr('href')!, item.link!).href,
-                                name: $a.text().trim(),
-                            };
-                        }),
-                });
+                item.title ||= content('h1').first().text() || content('h2').first().text();
+                item.description = content('#detail, .xlcontent, .pages_content').html();
 
                 return item;
-            })
-        )
-    );
+            }
+
+            item.author = detailResponse.match(/来源：(.*?)</)?.[1]?.trim();
+
+            content('.pchide').remove();
+
+            item.title ||= content('div.detail-title h1').text();
+            item.pubDate = timezone(parseDate(content('div.detail-title-des h2 p, .info').first().text().trim()), 8);
+            item.description = renderDescription({
+                description: (content('.TRS_Editor').html() || content('.TRS_UEDITOR').html()) ?? undefined,
+                attachments: content('a[oldsrc]')
+                    .toArray()
+                    .map((a) => {
+                        const $a = $(a);
+                        return {
+                            link: new URL($a.attr('href')!, item.link!).href,
+                            name: $a.text().trim(),
+                        };
+                    }),
+            });
+
+            return item;
+        });
+    const articles = await readPolicyArticles(items, fetchItem, 'No statistics article completed');
+    markPartialPolicyFeed(ctx, articles.length, items.length);
 
     return {
         title: $('title').text(),
         link: currentUrl,
-        item: items,
+        item: articles,
     };
 }

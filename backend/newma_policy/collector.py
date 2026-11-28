@@ -6,14 +6,21 @@ from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
+from ipaddress import IPv6Address, ip_address
 import re
 from xml.etree import ElementTree
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 
 
-STRATEGIC_AUTHORITY_TERMS = ("中共中央", "中央政治局", "国务院", "全国人民代表大会")
+STRATEGIC_AUTHORITY_TERMS = ("中共中央", "中办国办", "中央政治局", "国务院", "全国人民代表大会")
+STRATEGIC_SCOPE_TERMS = (
+    "宏观调控", "经济工作", "经济体制", "财政体制", "财税体制", "税制改革",
+    "金融体制", "货币政策框架", "资本市场", "全国统一大市场", "全面深化改革",
+    "新质生产力", "高质量发展", "科技创新和产业创新",
+)
 MARKET_WIDE_TOOL_TERMS = (
     "降准", "降低存款准备金率", "降息", "政策利率", "印花税",
     "赤字率", "特别国债", "资本市场支持工具",
@@ -59,6 +66,13 @@ ENTITY_RULES = [
     ("concept", "数据要素", ("数据要素",)),
     ("concept", "绿色低碳", ("绿色低碳", "碳达峰", "碳中和")),
 ]
+# Regulatory authorities are publishers, not evidence of an affected industry.
+# Mask only explicit names; commercial banks and actual sector terms remain.
+REGULATORY_AUTHORITY_NAMES = (
+    "中国银行保险监督管理委员会", "中国银行业监督管理委员会",
+    "中国证券监督管理委员会", "中国保险监督管理委员会",
+    "中国人民银行", "人民银行",
+)
 TRADED_ENTITY_RULES = [
     ("etf", "沪深300ETF", "510300", ("沪深300ETF", "沪深300")),
     ("etf", "上证50ETF", "510050", ("上证50ETF", "上证50")),
@@ -77,12 +91,32 @@ POLICY_SPECIALIST_SOURCES = {"pbc", "csrc", "ndrc", "mof", "nfra", "miit", "stat
 
 
 class _TextExtractor(HTMLParser):
+    BLOCK_TAGS = {
+        "p", "div", "section", "article", "header", "footer", "blockquote",
+        "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+        "table", "tr", "td", "th", "dl", "dt", "dd", "br", "hr",
+    }
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self.ignored_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in {"head", "style", "script", "template", "noscript"}:
+            self.ignored_depth += 1
+        elif not self.ignored_depth and tag in self.BLOCK_TAGS:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"head", "style", "script", "template", "noscript"}:
+            self.ignored_depth = max(0, self.ignored_depth - 1)
+        elif not self.ignored_depth and tag in self.BLOCK_TAGS:
+            self.parts.append(" ")
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data)
+        if not self.ignored_depth:
+            self.parts.append(data)
 
 
 def clean_policy_text(value: str, limit: int = 280) -> str:
@@ -90,7 +124,9 @@ def clean_policy_text(value: str, limit: int = 280) -> str:
         return ""
     parser = _TextExtractor()
     parser.feed(value)
-    text = unescape(" ".join(parser.parts))
+    parser.close()
+    # Inline formatting must not split dates, amounts or percentages.
+    text = unescape("".join(parser.parts))
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) <= limit:
         return text
@@ -109,13 +145,16 @@ def _published_date(value: str) -> date | None:
     if not value:
         return None
     try:
-        return parsedate_to_datetime(value).date()
+        published = parsedate_to_datetime(value)
     except (TypeError, ValueError, OverflowError):
-        pass
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
-    except ValueError:
-        return None
+        try:
+            published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    # These official Chinese sources publish civil dates in Beijing time.
+    if published.tzinfo is not None:
+        published = published.astimezone(ZoneInfo("Asia/Shanghai"))
+    return published.date()
 
 
 def classify_document_type(title: str, summary: str = "") -> str:
@@ -128,6 +167,10 @@ def classify_document_type(title: str, summary: str = "") -> str:
 
 def is_policy_document(title: str, summary: str, source_id: str) -> bool:
     """Exclude ordinary government news from the policy evidence store."""
+    if any(term in title for term in ("功勋奖章", "荣誉称号", "任免名单")) and not any(
+        term in title for term in ("办法", "条例", "规定", "制度")
+    ):
+        return False
     if source_id in POLICY_SPECIALIST_SOURCES:
         return True
     del summary
@@ -162,10 +205,12 @@ def assess_policy(
     score = 0
     rationale: list[str] = []
     strategic_authority = any(term in title for term in STRATEGIC_AUTHORITY_TERMS)
+    strategic_scope = any(term in title for term in STRATEGIC_SCOPE_TERMS)
     market_wide_tool = any(term in title for term in MARKET_WIDE_TOOL_TERMS)
     if strategic_authority:
-        score += 4
-        rationale.append("发布或决策层级属于中央战略层")
+        rationale.append("发文或决策层级属于中央层级，但机构级别不等于跨市场影响")
+    if strategic_scope:
+        rationale.append("标题涉及宏观框架或跨行业主题，实际影响仍须核验正文条款")
     if market_wide_tool:
         score += 4
         rationale.append("涉及利率、准备金或全市场定价工具")
@@ -176,9 +221,9 @@ def assess_policy(
         score += 2
         rationale.append("涉及行业规则、执行方案或政策工具调整")
 
-    if strategic_authority or market_wide_tool:
+    if (strategic_authority and strategic_scope) or market_wide_tool:
         level = 3
-    elif score >= 2:
+    elif score >= 2 or strategic_authority:
         level = 2
     else:
         level = 1
@@ -211,9 +256,13 @@ def classify_policy(title: str, summary: str, source: dict) -> tuple[str, list[s
 
 def extract_policy_entities(title: str, summary: str) -> list[dict]:
     text = f"{title} {summary}"
+    industry_text = text
+    for authority in REGULATORY_AUTHORITY_NAMES:
+        industry_text = industry_text.replace(authority, " ")
     entities: list[dict] = []
     for entity_type, name, terms in ENTITY_RULES:
-        matched = next((term for term in terms if term in text), None)
+        evidence_text = industry_text if entity_type == "industry" else text
+        matched = next((term for term in terms if term in evidence_text), None)
         if matched:
             slug = hashlib.sha1(name.encode()).hexdigest()[:12]
             entities.append({
@@ -246,14 +295,53 @@ def extract_policy_entities(title: str, summary: str) -> list[dict]:
     return entities[:20]
 
 
+def recheck_rule_industries(event: dict, document_text: str | None = None) -> list[dict]:
+    """Project saved rule tags against their text without rewriting archives."""
+    if event.get("discoveredBy") == "official-import" and document_text is None:
+        # Import tags were derived from full text; a short summary cannot refute them.
+        return event["entities"]
+    text = document_text if event.get("discoveredBy") == "official-import" else event["summary"]
+    current = {item["displayName"]: item for item in extract_policy_entities(event["title"], text)
+               if item["type"] == "industry"}
+    entities = []
+    for entity in event["entities"]:
+        if entity.get("type") == "industry" and entity.get("source") == "rule":
+            verified = current.get(entity.get("displayName"))
+            if verified is not None:
+                entities.append({**entity, "evidence": verified["evidence"]})
+        else:
+            entities.append(entity)
+    return entities
+
+
 def _is_official_link(link: str, source_url: str) -> bool:
-    link_host = (urlsplit(link).hostname or "").removeprefix("www.")
+    try:
+        parsed = urlsplit(link)
+        link_host = (parsed.hostname or "").removeprefix("www.")
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
+        return False
     source_host = (urlsplit(source_url).hostname or "").removeprefix("www.")
     return bool(link_host and source_host and (link_host == source_host or link_host.endswith(f".{source_host}")))
 
 
 def parse_policy_feed(xml: str, source: dict) -> list[dict]:
+    events, _ = _parse_policy_feed(xml, source)
+    return events
+
+
+def _entry_quality(rejected: int, total: int) -> str:
+    if not rejected:
+        return ""
+    return f"条目校验：{rejected}/{total} 条缺少有效标题、官方 HTTP 链接或发布日期，未采用；仅保留已核验条目，不代表本次订阅完整。"
+
+
+def _parse_policy_feed(xml: str, source: dict) -> tuple[list[dict], str]:
     root = ElementTree.fromstring(xml)
+    if not ((root.tag == "rss" and root.find("channel") is not None)
+            or root.tag == "{http://www.w3.org/2005/Atom}feed"):
+        raise ValueError("官方渠道未返回有效 RSS/Atom 订阅")
     entries = root.findall(".//item")
     atom = False
     if not entries:
@@ -261,6 +349,7 @@ def parse_policy_feed(xml: str, source: dict) -> list[dict]:
         atom = True
 
     events = []
+    valid_entries = 0
     for entry in entries:
         if atom:
             title = _text(entry, "{http://www.w3.org/2005/Atom}title")
@@ -276,6 +365,7 @@ def parse_policy_feed(xml: str, source: dict) -> list[dict]:
         event_date = _published_date(published)
         if not title or not _is_official_link(link, source["url"]) or event_date is None:
             continue
+        valid_entries += 1
         summary = clean_policy_text(summary)
         if not is_policy_document(title, summary, source["id"]):
             continue
@@ -284,7 +374,12 @@ def parse_policy_feed(xml: str, source: dict) -> list[dict]:
         level, confidence, rationale = assess_policy(title, summary, document_type)
         category, market_scope = classify_policy(title, summary, source)
         entities = extract_policy_entities(title, summary)
-        digest = hashlib.sha1(f"{source['id']}:{link}".encode()).hexdigest()[:16]
+        # The statistics feed historically used HTTP links. Keep those IDs when
+        # transport upgrades to HTTPS, so saved reviews still refer to one event.
+        identity_link = link
+        if source["id"] == "stats" and link.startswith("https://www.stats.gov.cn/"):
+            identity_link = link.replace("https:", "http:", 1)
+        digest = hashlib.sha1(f"{source['id']}:{identity_link}".encode()).hexdigest()[:16]
         content_hash = hashlib.sha256(f"{title}:{event_date}:{summary}".encode()).hexdigest()
         events.append({
             "id": f"feed-{source['id']}-{digest}", "title": title,
@@ -300,17 +395,32 @@ def parse_policy_feed(xml: str, source: dict) -> list[dict]:
             "entities": entities,
             "contentHash": content_hash,
         })
-    return events
+    if entries and not valid_entries:
+        raise ValueError("订阅条目缺少有效标题、官方链接或发布日期，不能确认渠道正常")
+    # Valid non-policy news is an intentional filter, not a parsing gap.
+    return events, _entry_quality(len(entries) - valid_entries, len(entries))
 
 
 async def collect_gov_policy_index(client: httpx.AsyncClient, source: dict) -> list[dict]:
+    events, _ = await _collect_gov_policy_index(client, source)
+    return events
+
+
+async def _collect_gov_policy_index(client: httpx.AsyncClient, source: dict) -> tuple[list[dict], str]:
     response = await client.get("https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json")
     response.raise_for_status()
     rows = response.json()
+    if not isinstance(rows, list):
+        raise ValueError("官方政策目录未返回条目列表")
+    rows = rows[:60]
     events = []
-    for row in rows[:60]:
-        title, link = str(row.get("TITLE", "")).strip(), str(row.get("URL", "")).strip()
-        published = str(row.get("DOCRELPUBTIME", ""))[:10]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if not all(isinstance(row.get(key), str) for key in ("TITLE", "URL", "DOCRELPUBTIME")):
+            continue
+        title, link = row["TITLE"].strip(), row["URL"].strip()
+        published = row["DOCRELPUBTIME"][:10]
         try:
             date.fromisoformat(published)
         except ValueError:
@@ -334,7 +444,31 @@ async def collect_gov_policy_index(client: httpx.AsyncClient, source: dict) -> l
         })
     if not events:
         raise ValueError("官方政策目录没有可解析的记录")
-    return events
+    return events, _entry_quality(len(rows) - len(events), len(rows))
+
+
+def _collection_failure_reason(error: Exception) -> str:
+    # Exceptions may be empty or contain internal URLs and upstream response data.
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return "请求超时：本次未取得完整渠道数据，不能据此判断没有新政策。"
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"渠道返回 HTTP {error.response.status_code}，本次未取得有效数据。"
+    if isinstance(error, httpx.HTTPError):
+        return "渠道连接失败：网络或传输暂不可用，本次未取得有效数据。"
+    return "渠道响应格式无效或缺少有效政策条目，请核验来源。"
+
+
+def _loopback_collector(base_url: str) -> bool:
+    host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        address = ip_address(host)
+        return address.is_loopback or (
+            isinstance(address, IPv6Address) and address.ipv4_mapped is not None and address.ipv4_mapped.is_loopback
+        )
+    except ValueError:
+        return False
 
 
 async def collect_policy_feeds(
@@ -345,26 +479,57 @@ async def collect_policy_feeds(
         return [], {"mode": "official-source-registry", "status": "not-configured", "feeds": []}
 
     owns_client = client is None
-    http_client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True)
-    async def collect_source(source: dict) -> tuple[list[dict], dict] | None:
+    loopback = _loopback_collector(base_url)
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    http_client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True, trust_env=not loopback)
+    async def fetch_source(source: dict) -> tuple[list[dict], dict] | None:
         path = source.get("rssHubPath")
         if not path:
             return None
         url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
         try:
-            response = await http_client.get(url, headers={"Accept": "application/rss+xml, application/atom+xml, application/xml"})
+            remaining_ms = max(1, int((deadline - asyncio.get_running_loop().time()) * 1000))
+            response = await http_client.get(url, headers={
+                "Accept": "application/rss+xml, application/atom+xml, application/xml",
+                "X-Newma-Policy-Timeout-Ms": str(remaining_ms),
+            })
             response.raise_for_status()
-            parsed = parse_policy_feed(response.text, source)
+            parsed, quality = _parse_policy_feed(response.text, source)
+            partial = response.headers.get("X-Newma-Policy-Partial")
+            reasons = [quality] if quality else []
+            if partial is not None:
+                match = re.fullmatch(r"([0-9]{1,6})/([0-9]{1,6})", partial)
+                if not match or not 0 < int(match[1]) < int(match[2]):
+                    raise ValueError("Invalid partial collection counts")
+                reasons.insert(0, f"部分采集：本次目录正文取得 {partial} 篇，其余失败或未在期限内完成；保留已取得内容，不代表渠道完整。")
+            if reasons:
+                return parsed, {"sourceId": source["id"], "status": "partial", "items": len(parsed),
+                                "reason": " ".join(reasons)}
             return parsed, {"sourceId": source["id"], "status": "ok", "items": len(parsed)}
         except (httpx.HTTPError, ElementTree.ParseError, ValueError) as error:
+            reason = _collection_failure_reason(error)
             if source["id"] == "gov":
                 try:
-                    events = await collect_gov_policy_index(http_client, source)
-                    return events, {"sourceId": "gov", "status": "ok", "items": len(events),
-                                    "reason": "RSSHub 获取失败，已改用中国政府网官方政策目录 JSON；正文需另行读取。"}
-                except (httpx.HTTPError, ValueError, TypeError):
-                    pass
-            return [], {"sourceId": source["id"], "status": "failed", "items": 0, "reason": str(error)[:160]}
+                    if owns_client and loopback:
+                        # The official external fallback keeps its normal proxy policy.
+                        async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as fallback_client:
+                            events, quality = await _collect_gov_policy_index(fallback_client, source)
+                    else:
+                        events, quality = await _collect_gov_policy_index(http_client, source)
+                    return events, {"sourceId": "gov", "status": "partial" if quality else "ok", "items": len(events),
+                                    "reason": "RSSHub 获取失败，已改用中国政府网官方政策目录 JSON；正文需另行读取。" + quality}
+                except (httpx.HTTPError, ValueError, TypeError) as fallback_error:
+                    reason = f"RSSHub：{reason} 官方目录：{_collection_failure_reason(fallback_error)}"
+            return [], {"sourceId": source["id"], "status": "failed", "items": 0, "reason": reason}
+
+    async def collect_source(source: dict) -> tuple[list[dict], dict] | None:
+        try:
+            # One budget includes RSS, response body and the official fallback.
+            async with asyncio.timeout_at(deadline):
+                return await fetch_source(source)
+        except TimeoutError as error:
+            return [], {"sourceId": source["id"], "status": "failed", "items": 0,
+                        "reason": _collection_failure_reason(error)}
 
     try:
         results = [result for result in await asyncio.gather(*(collect_source(source) for source in sources)) if result is not None]
@@ -376,6 +541,6 @@ async def collect_policy_feeds(
     feed_status = [status for _, status in results]
     successful = sum(item["status"] == "ok" for item in feed_status)
     status = "ready" if successful == len(feed_status) else "degraded"
-    if not successful:
+    if not successful and not any(item["status"] == "partial" for item in feed_status):
         status = "unavailable"
     return events, {"mode": "rsshub-live", "status": status, "feeds": feed_status, "collectedAt": datetime.now(timezone.utc).isoformat()}

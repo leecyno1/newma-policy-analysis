@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,10 @@ ON policy_assessment_reviews(policy_id, reviewed_at DESC);
 """
 
 
+class PolicyEvidenceUnavailable(RuntimeError):
+    """The existing evidence library cannot be read without modifying it."""
+
+
 class PolicyStore:
     def __init__(self, database_path: Path):
         self._database_path = database_path
@@ -99,7 +104,7 @@ class PolicyStore:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
-    def _event(row: sqlite3.Row) -> dict[str, Any]:
+    def _event(row: sqlite3.Row, document: dict | None = None) -> dict[str, Any]:
         event = {
             "id": row["id"],
             "title": row["title"],
@@ -124,7 +129,66 @@ class PolicyStore:
         }
         if row["discovered_by"]:
             event["discoveredBy"] = row["discovered_by"]
+        if (not isinstance(event["entities"], list)
+                or any(not isinstance(entity, dict) for entity in event["entities"])
+                or not isinstance(event["rationale"], list) or not isinstance(event["marketScope"], list)):
+            raise ValueError("Invalid policy record")
+        from .collector import recheck_rule_industries
+        event["entities"] = recheck_rule_industries(event, document.get("text") if document else None)
         return event
+
+    @staticmethod
+    def _event_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+        # Explicit columns also reject an incomplete but empty legacy schema.
+        return connection.execute("""
+            SELECT id, source_url, title, event_date, institution, category, level,
+                   status, certainty, summary, rationale_json, market_scope_json,
+                   discovered_by, assessment_confidence, assessment_status,
+                   document_type, lifecycle_stage, policy_series_key, entities_json,
+                   first_seen_at, last_seen_at
+            FROM policy_events ORDER BY event_date DESC, last_seen_at DESC
+        """).fetchall()
+
+    @staticmethod
+    def _latest_documents(connection: sqlite3.Connection, policy_id: str | None = None) -> dict[str, dict]:
+        if policy_id is not None:
+            rows = connection.execute("""SELECT id, policy_id, payload_json FROM policy_documents
+                                         WHERE policy_id = ? ORDER BY id DESC LIMIT 1""", (policy_id,)).fetchall()
+        else:
+            rows = connection.execute("""
+                SELECT d.id, d.policy_id, d.payload_json FROM policy_documents d JOIN
+                (SELECT policy_id, MAX(id) AS latest FROM policy_documents GROUP BY policy_id) v
+                ON d.id = v.latest
+            """).fetchall()
+        documents = {}
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            if not isinstance(payload, dict) or (payload.get("text") is not None and not isinstance(payload["text"], str)):
+                raise ValueError("Invalid policy document")
+            documents[row["policy_id"]] = {**payload, "revision": row["id"]}
+        return documents
+
+    @staticmethod
+    def _document_summaries(documents: dict[str, dict]) -> dict[str, dict]:
+        return {policy_id: {key: value for key, value in document.items()
+                           if key not in {"text", "paragraphs", "attachments"}}
+                for policy_id, document in documents.items()}
+
+    def evidence_snapshot(self) -> tuple[list[dict], dict, dict]:
+        """Read one committed snapshot, never initialize or migrate the library."""
+        try:
+            uri = self._database_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("BEGIN")
+                rows = self._event_rows(connection)
+                documents = self._latest_documents(connection)
+                runs = self._source_runs(connection)
+                events = [self._event(row, documents.get(row["id"])) for row in rows]
+                return events, self._document_summaries(documents), runs
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError) as error:
+            raise PolicyEvidenceUnavailable("政策证据库缺失、不完整或无法读取；未创建或修复数据库，请先核验资料。") from error
 
     def upsert_events(self, events: list[dict[str, Any]]) -> None:
         if not events:
@@ -144,6 +208,7 @@ class PolicyStore:
                       content_hash, first_seen_at, last_seen_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
+                      source_url = excluded.source_url,
                       title = excluded.title,
                       event_date = excluded.event_date,
                       institution = excluded.institution,
@@ -191,11 +256,11 @@ class PolicyStore:
                 )
 
     def list_events(self) -> list[dict[str, Any]]:
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT * FROM policy_events ORDER BY event_date DESC, last_seen_at DESC"
-            ).fetchall()
-        return [self._event(row) for row in rows]
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN")
+            rows = self._event_rows(connection)
+            documents = self._latest_documents(connection)
+            return [self._event(row, documents.get(row["id"])) for row in rows]
 
     def document_versions(self, policy_id: str, limit: int = 2) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -206,19 +271,8 @@ class PolicyStore:
         return [{**json.loads(row["payload_json"]), "revision": row["id"]} for row in rows]
 
     def document_summaries(self) -> dict[str, dict]:
-        with self._connect() as connection:
-            rows = connection.execute("""
-                SELECT d.* FROM policy_documents d JOIN
-                (SELECT policy_id, MAX(id) AS latest FROM policy_documents GROUP BY policy_id) v
-                ON d.id = v.latest
-            """).fetchall()
-        return {
-            row["policy_id"]: {
-                **{key: value for key, value in json.loads(row["payload_json"]).items()
-                   if key not in {"text", "paragraphs", "attachments"}},
-                "revision": row["id"],
-            } for row in rows
-        }
+        with closing(self._connect()) as connection, connection:
+            return self._document_summaries(self._latest_documents(connection))
 
     def save_document(self, policy_id: str, document: dict) -> dict:
         with self._connect() as connection:
@@ -269,7 +323,8 @@ class PolicyStore:
             updated = connection.execute(
                 "SELECT * FROM policy_events WHERE id = ?", (event_id,)
             ).fetchone()
-        return self._event(updated) if updated else None
+            document = self._latest_documents(connection, event_id).get(event_id) if updated and updated["discovered_by"] == "official-import" else None
+        return self._event(updated, document) if updated else None
 
     def record_source_runs(self, feeds: list[dict[str, Any]], attempted_at: str) -> None:
         if not feeds:
@@ -298,8 +353,13 @@ class PolicyStore:
                 )
 
     def source_runs(self) -> dict[str, dict[str, Any]]:
-        with self._connect() as connection:
-            rows = connection.execute("SELECT * FROM policy_source_runs").fetchall()
+        with closing(self._connect()) as connection, connection:
+            return self._source_runs(connection)
+
+    @staticmethod
+    def _source_runs(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        rows = connection.execute("""SELECT source_id, status, items, last_attempt_at,
+                                     last_success_at, last_error FROM policy_source_runs""").fetchall()
         return {
             row["source_id"]: {
                 "sourceId": row["source_id"],

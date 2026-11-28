@@ -21,6 +21,55 @@ HTML = """<html><head><meta name="author" content="网站编辑"></head><body>
 URL = "https://www.gov.cn/zhengce/content/test.htm"
 
 
+def news_document(sentence, title="公布《测试政策条例》"):
+    return ('<html><head><meta name="ArticleTitle" content="' + title
+            + '"><meta name="firstpublishedtime" content="2026-11-09"></head>'
+            + '<div id="UCAP-CONTENT"><p>' + sentence + '</p><p>'
+            + '本段为合成测试说明，文件旨在明确相关制度安排；尚未核验实际执行、产业传导和投资影响。'
+              '这些内容不是任何真实政策结论，不能据此推算持仓收益。'
+            + '</p></div></html>')
+
+
+@pytest.mark.parametrize("sentence", [
+    '近日公布 《测试政策条例》 （以下简称《条例》），自2027年1月1日起施行。',
+    '《测试政策条例》自2027年1月1日起施行。',
+    '本条例将自2027年1月1日开始施行。',
+    '公布《测试政策条例》（以下简称《条例》）。《条例》自2027年1月1日起施行。',
+    '《测试政策条例》已经2026年9月18日会议通过，现予公布，自2027年1月1日起施行。',
+])
+def test_news_commencement_is_bound_to_named_current_document(sentence):
+    document = parse_official_document(news_document(sentence), URL)
+    assert document["effectiveAt"] == "2027-01-01"
+    assert "2027年1月1日" in document["effectiveDateQuote"]
+    assert document["publishedAt"] == "2026-11-09"
+    assert document["issuedAt"] is None
+
+
+@pytest.mark.parametrize("sentence", [
+    '《其他条例》自2027年1月1日起施行；《测试政策条例》施行日期另行公布。',
+    '《测试政策条例》参考《其他条例》自2027年1月1日起施行的规定。',
+    '《测试政策条例》拟自2027年1月1日起施行，现向社会征求意见。',
+    '《测试政策条例》到2027年1月1日完成试点，再研究施行日期。',
+    '《测试政策条例》第三条自2027年1月1日起施行，其余条款另行公布。',
+    '《测试政策条例》自2027年2月30日起施行。',
+    '本条例参照《其他条例》自2027年1月1日起施行的规定。',
+    '《测试政策条例》自2027年1月1日起施行。另载本条例自2027年2月1日起施行。',
+])
+def test_news_does_not_promote_other_dates_or_ambiguous_commencement(sentence):
+    document = parse_official_document(news_document(sentence), URL)
+    assert document["effectiveAt"] is None
+
+
+@pytest.mark.parametrize("signature,expected", [("2026年09月19日", "2026-09-19"), ("待核验", None)])
+def test_immediate_commencement_does_not_use_website_republication(signature, expected):
+    html = HTML.replace("2026年09月19日", signature).replace(
+        "本条例自2026年12月1日起施行。", "本条例自公布之日起施行。")
+    document = parse_official_document(html, URL)
+    assert document["effectiveAt"] == expected
+    assert document["publishedAt"] == "2026-09-24"
+    assert "公布之日起施行" in document["effectiveDateQuote"]
+
+
 def test_document_excludes_navigation_and_distinguishes_dates():
     result = parse_official_document(HTML, URL)
     assert result["issuer"] == "测试机关"
@@ -30,6 +79,26 @@ def test_document_excludes_navigation_and_distinguishes_dates():
     assert result["effectiveAt"] == "2026-12-01"
     assert "首页" not in result["text"] and "不能作为正文" not in result["text"]
     assert result["effectiveDateQuote"].startswith("第三条")
+
+
+@pytest.mark.parametrize("metadata", [
+    '<meta name="firstpublishedtime" content="2026-10-21-18:17:00">',
+    '<meta name="FirstPublishedTime" content="2026-10-21-18:17:00">',
+    '<meta name="pubdate" content="待核验"><meta name="firstpublishedtime" content="2026-10-21-18:17:00">',
+])
+def test_gov_first_publication_metadata_not_page_modification(metadata):
+    html = HTML.replace("发布日期：", "其他字段：").replace("<head>", "<head>" + metadata +
+        '<meta name="lastmodifiedtime" content="2026-10-27-18:17:00">')
+    result = parse_official_document(html, URL)
+    assert result["publishedAt"] == "2026-10-21"
+    assert result["issuedAt"] == "2026-09-19"
+    assert result["effectiveAt"] == "2026-12-01"
+
+
+def test_missing_publication_is_not_inferred_from_modified_time_or_body():
+    html = HTML.replace("发布日期：", "其他字段：").replace("<head>", "<head>" +
+        '<meta name="lastmodifiedtime" content="2026-10-27-18:17:00">')
+    assert parse_official_document(html, URL)["publishedAt"] is None
 
 
 def test_targets_and_other_documents_are_not_effective_dates():
@@ -127,6 +196,26 @@ def test_sector_framework_is_not_strategic_due_to_referenced_authority():
     assert assess_policy("铁路科技创新规划通知", "依据国务院条例推进工作")[0] == 2
 
 
+@pytest.mark.asyncio
+async def test_directory_summary_reflects_saved_body_without_claiming_verified_clauses(tmp_path):
+    from newma_policy.service import policy_dashboard, policy_events
+
+    database = tmp_path / "policy.db"
+    store = PolicyStore(database)
+    event = {**policy_events()[0], "id": "feed-gov-test", "discoveredBy": "rsshub",
+             "title": "测试政策通知", "summary": "官方政策目录已发现此文件，正文尚未读取；目录标题不能代替条款证据。"}
+    store.upsert_events([event])
+    before = await policy_dashboard(database_path=database)
+    assert "正文尚未读取" in next(row for row in before["events"] if row["id"] == event["id"])["summary"]
+    store.save_document(event["id"], parse_official_document(HTML, URL))
+    after = await policy_dashboard(database_path=database)
+    row = next(row for row in after["events"] if row["id"] == event["id"])
+    assert row["documentEvidence"]["status"] == "available"
+    assert "正文已保存" in row["summary"]
+    assert "正文尚未读取" not in row["summary"]
+    assert "核验条款" in row["summary"]
+
+
 def test_import_document_persists_and_interpretation_uses_body(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from newma_policy.app import create_app
@@ -150,3 +239,46 @@ def test_import_document_persists_and_interpretation_uses_body(tmp_path, monkeyp
         event = next(item for item in events if item["id"] == identity)
         assert event["lifecycleStage"] == "effective"
         assert event["lifecycleBasis"] == "official-effective-date"
+
+
+def test_reextract_commencement_keeps_old_evidence_and_updates_dashboard(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from newma_policy.app import create_app
+    from newma_policy.runtime import Settings
+
+    database = tmp_path / "policy.db"
+    parsed = parse_official_document(news_document(
+        '公布《测试政策条例》（以下简称《条例》），自2027年1月1日起施行。'), URL)
+    old = {**parsed, "effectiveAt": None, "effectiveDateQuote": None}
+    response = old
+
+    async def fetch(url):
+        return response
+
+    monkeypatch.setattr("newma_policy.routes.fetch_official_document", fetch)
+    with TestClient(create_app(Settings(database_path=database))) as client:
+        imported = client.post("/api/policy-analysis/import", json={"url": URL}).json()
+        identity = imported["event"]["id"]
+        first = imported["document"]
+        response = parsed
+        updated = client.post(f"/api/policy-analysis/events/{identity}/document")
+        assert updated.status_code == 200
+        current = updated.json()
+        assert current["revision"] > first["revision"]
+        assert current["text"] == first["text"]
+        assert current["effectiveAt"] == "2027-01-01"
+        versions = PolicyStore(database).document_versions(identity)
+        assert versions[1]["effectiveAt"] is None
+        assert versions[1]["revision"] == first["revision"]
+        repeated = client.post(f"/api/policy-analysis/events/{identity}/document").json()
+        assert repeated["revision"] == current["revision"]
+        for as_of, stage in [("2026-11-09", "published"), ("2027-01-01", "effective")]:
+            data = client.get(f"/api/policy-analysis?as_of={as_of}").json()
+            event = next(row for row in data["events"] if row["id"] == identity)
+            assert event["date"] == "2026-11-09"
+            assert event["lifecycleStage"] == stage
+            assert event["documentEvidence"]["effectiveAt"] == "2027-01-01"
+            assert event["documentEvidence"]["effectiveDateQuote"] == parsed["effectiveDateQuote"]
+        report = client.post(f"/api/policy-analysis/events/{identity}/interpretation").json()
+        assert report["document"]["effectiveAt"] == "2027-01-01"
+        assert report["document"]["revision"] == current["revision"]

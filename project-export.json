@@ -24,9 +24,9 @@
     },
     {
       "name": "@newma-desk/mod-sdk",
-      "version": "0.1.0",
-      "file": "vendor/newma-desk-mod-sdk-0.1.0.tgz",
-      "integrity": "sha512-qVssfsiqqXNdzzC4G0iv7aQfSw0oZh/+1xXkR4TloQu+BWgkm5+0I9bWBmpLCI3DOZwkDPB/HBRDIRaVATTmmw=="
+      "version": "0.1.3-rc.1",
+      "file": "vendor/newma-desk-mod-sdk-0.1.3-rc.1.tgz",
+      "integrity": "sha512-74qFL1uNx01ZKaTjC+KDc/3Kit34MGOdYLe6iuUGT2H2JdpMvo8lG0smBGOLISiBx/mfylKaAvM0cryfuacmoQ=="
     }
   ],
   "acceptance": "not-yet-verified",

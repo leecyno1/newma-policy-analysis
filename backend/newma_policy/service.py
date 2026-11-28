@@ -163,7 +163,7 @@ async def policy_dashboard(
     *,
     database_path: Path,
     rsshub_base_url: str = "",
-    timeout_seconds: float = 8.0,
+    timeout_seconds: float = 25.0,
     refresh: bool = False,
 ) -> dict:
     current = today or date.today()
@@ -181,27 +181,32 @@ async def policy_dashboard(
     else:
         collector_state = {
             "mode": "rsshub-cache" if rsshub_base_url else "official-source-registry",
-            "status": "not-configured",
+            "status": "pending" if rsshub_base_url else "not-configured",
             "feeds": [],
         }
     stored_runs = store.source_runs()
-    if not refresh and stored_runs:
-        active_sources = [source for source in OFFICIAL_SOURCES if source["rssHubPath"]]
-        feeds = [
-            stored_runs.get(source["id"], {
-                "sourceId": source["id"], "status": "pending", "items": 0,
-            })
-            for source in active_sources
-        ]
+    active_sources = [source for source in OFFICIAL_SOURCES if source["rssHubPath"]]
+    feeds = [
+        stored_runs.get(source["id"], {
+            "sourceId": source["id"], "status": "pending", "items": 0,
+        })
+        for source in active_sources
+    ]
+    has_active_runs = any(source["id"] in stored_runs for source in active_sources)
+    if has_active_runs and (not refresh or collector_state["status"] == "not-configured"):
         successful = sum(feed["status"] == "ok" for feed in feeds)
+        partial = any(feed["status"] == "partial" for feed in feeds)
         collector_state = {
             "mode": "rsshub-cache",
-            "status": "ready" if successful == len(feeds) else "degraded" if successful else "unavailable",
+            "status": ("not-configured" if not rsshub_base_url else
+                       "ready" if successful == len(feeds) else "degraded" if successful or partial else "unavailable"),
             "feeds": feeds,
             "collectedAt": max(
                 (feed.get("lastAttemptAt", "") for feed in feeds), default=""
             ),
         }
+    elif not refresh and rsshub_base_url:
+        collector_state["feeds"] = feeds
     else:
         collector_state["feeds"] = [
             {**stored_runs.get(feed["sourceId"], {}), **feed}
@@ -223,6 +228,9 @@ async def policy_dashboard(
         item["lifecycleStage"] = lifecycle_stage
         item["policySeriesKey"] = series_key
         item["documentEvidence"] = documents.get(item["id"])
+        if ((item["documentEvidence"] or {}).get("status") == "available"
+                and item["summary"] == "官方政策目录已发现此文件，正文尚未读取；目录标题不能代替条款证据。"):
+            item["summary"] = "官方政策目录已发现此文件，官方正文已保存；请结合正文记录核验条款，目录标题不能代替条款证据。"
         item["lifecycleBasis"] = "title-rule"
         if lifecycle_stage == "effective":
             item["lifecycleStage"] = "published"
@@ -275,6 +283,7 @@ async def policy_dashboard(
             "foundation": "DIYgod/RSSHub",
             "revision": "ddaa58f793eb5c5a8075ec507ce86dcd2e17cd95",
             **collector_state,
+            "configured": bool(rsshub_base_url),
             "note": "公共 RSSHub 实例不作为生产依赖；本地采集器启用后可按 rssHubPath 增量接入。",
         },
     }

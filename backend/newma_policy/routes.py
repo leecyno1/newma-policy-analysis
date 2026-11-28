@@ -1,6 +1,7 @@
 from datetime import date
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 import hashlib
 from urllib.parse import urlsplit
@@ -8,11 +9,21 @@ from urllib.parse import urlsplit
 from newma_policy.runtime import Settings, get_settings
 from newma_policy.service import OFFICIAL_SOURCES, build_policy_interpretation, policy_dashboard
 from newma_policy.documents import fetch_official_document
-from newma_policy.store import PolicyStore
+from newma_policy.store import PolicyStore, PolicyEvidenceUnavailable
 from newma_policy.collector import assess_policy, classify_document_type, classify_lifecycle, classify_policy, extract_policy_entities, clean_policy_text
 import httpx
 
 router = APIRouter(prefix="/api/policy-analysis", tags=["policy-analysis"])
+
+from .market_evidence import EvidenceQuery, read_market_evidence
+
+
+@router.get("/market-evidence")
+def get_market_evidence(query: Annotated[EvidenceQuery, Query()], settings: Settings = Depends(get_settings)) -> dict:
+    try:
+        return read_market_evidence(settings.database_path, query)
+    except PolicyEvidenceUnavailable as error:
+        raise HTTPException(503, str(error)) from error
 
 
 class PolicyAssessmentReview(BaseModel):
@@ -98,14 +109,12 @@ async def get_policy_dashboard(
 
 @router.post("/refresh")
 async def refresh_policy_dashboard(
-    settings: Settings = Depends(get_settings),
+    request: Request,
 ) -> dict:
-    return await policy_dashboard(
-        database_path=settings.database_path,
-        rsshub_base_url=settings.policy_rsshub_base_url,
-        timeout_seconds=settings.policy_collector_timeout_seconds,
-        refresh=True,
-    )
+    refresher = getattr(request.app.state, "policy_refresh_service", None)
+    if refresher is None:
+        raise HTTPException(503, "政策采集服务未接入，未启动刷新。")
+    return await refresher.refresh()
 
 
 @router.patch("/events/{event_id}/assessment")

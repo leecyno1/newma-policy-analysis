@@ -39,6 +39,38 @@ def _date(value: str) -> str | None:
         return None
 
 
+def _effective_date(paragraphs: list[str], title: str, issued: str | None) -> tuple[str | None, str | None]:
+    # Bind news-style commencement to the document named by this page, not
+    # another law cited in its body. Short names require an explicit definition.
+    names = re.findall(r"《([^《》]+)》", title)
+    name = names[0] if len(names) == 1 else title if not names else None
+    subjects = [r"本(?:办法|条例|规定|细则|规则|通知|公告)"]
+    alias_clause = r"\s*[（(]以下简称《([^《》]+)》[）)]"
+    if name:
+        quoted = re.escape(f"《{name}》")
+        subjects.append(quoted)
+        for paragraph in paragraphs:
+            for alias in re.findall(quoted + alias_clause, paragraph):
+                subjects.append(re.escape(f"《{alias}》"))
+    subject = "(?:" + "|".join(dict.fromkeys(subjects)) + ")"
+    # Do not jump across citations, proposed dates or article-specific clauses.
+    preamble = (r"\s*(?:" + alias_clause + r")?\s*[，,]?\s*"
+                r"(?:已经[^。；《》]{1,120}?通过[，,]\s*现予公布[，,]\s*)?")
+    commencement = re.compile(subject + preamble + r"(?:将)?自(?:"
+                              r"(?P<date>" + DATE_PATTERN + r")\s*(?:起|开始)?"
+                              r"|(?P<immediate>公布|发布|印发)之日起)\s*(?:施行|实施|执行)")
+    candidates: dict[str | None, str] = {}
+    for paragraph in paragraphs:
+        for match in commencement.finditer(paragraph):
+            effective = _date(match.group("date")) if match.group("date") else issued
+            candidates.setdefault(effective, paragraph)
+    if len(candidates) == 1:
+        return next(iter(candidates.items()))
+    # Conflicting explicit dates need review; picking the first would silently
+    # put a potentially wrong commencement on the calendar.
+    return None, None
+
+
 def parse_official_document(html: str, url: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
     metadata = {
@@ -71,7 +103,12 @@ def parse_official_document(html: str, url: str) -> dict:
         if label in {"标题", "发文机关", "成文日期", "发布日期", "发文字号"} and value:
             fields[label] = value.get_text(" ", strip=True)
     title = fields.get("标题") or metadata.get("articletitle") or (soup.h1.get_text(" ", strip=True) if soup.h1 else "")
-    published = _date(fields.get("发布日期", "") or metadata.get("pubdate", "") or metadata.get("publishdate", ""))
+    # Government news-style policy pages use firstpublishedtime; modification
+    # metadata and dates in the body do not establish the publication date.
+    published = next((parsed for value in (
+        fields.get("发布日期", ""), metadata.get("pubdate", ""),
+        metadata.get("publishdate", ""), metadata.get("firstpublishedtime", ""),
+    ) if (parsed := _date(value))), None)
     issued = _date(fields.get("成文日期", ""))
     issuer = fields.get("发文机关") or metadata.get("issuedepartment") or None
     for index, paragraph in enumerate(paragraphs):
@@ -82,18 +119,7 @@ def parse_official_document(html: str, url: str) -> dict:
             if 2 <= len(previous) <= 60 and not re.search(r"[。；：]", previous):
                 issuer = issuer or previous
             break
-    effective = None
-    effective_quote = None
-    for paragraph in paragraphs:
-        match = re.search(r"(?:本[办法条例规定细则规则]+|本通知|本公告)[^。；]{0,30}?自(" + DATE_PATTERN + r")[起开始]*(?:施行|实施|执行)", paragraph)
-        if match:
-            effective, effective_quote = _date(match.group(1)), paragraph
-            break
-        if re.search(r"(?:本[办法条例规定细则规则]+|本通知|本公告)[^。；]{0,20}?自(?:公布|发布|印发)之日起(?:施行|实施|执行)", paragraph):
-            effective_quote = paragraph
-            # Do not replace the signature date with the website republishing date.
-            effective = issued
-            break
+    effective, effective_quote = _effective_date(paragraphs, title, issued)
     return {
         "status": "available", "sourceUrl": url, "title": title,
         "publishedAt": published, "issuedAt": issued, "issuer": issuer,

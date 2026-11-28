@@ -6,27 +6,36 @@ import got from '@/utils/got';
 import { parseDate } from '@/utils/parse-date';
 import timezone from '@/utils/timezone';
 
-const host = 'http://www.mofcom.gov.cn';
+const host = 'https://www.mofcom.gov.cn';
 
 export const route: Route = {
     path: '/article/:suffix{.+}',
     name: '政务公开',
     example: '/gov/mofcom/article/b',
-    parameters: { suffix: '支持形如 `http://www.mofcom.gov.cn/article/*` 的网站，传入 article 之后的后缀' },
+    parameters: { suffix: '旧版 article 之后的后缀；b 对应新版政策发布栏目 /zwgk/zcfb/' },
     maintainers: ['LogicJake'],
     handler,
 };
 
 async function handler(ctx) {
     const suffix = ctx.req.param('suffix');
-    const url = `http://www.mofcom.gov.cn/article/${suffix}/`;
+    const url = suffix === 'b' ? `${host}/zwgk/zcfb/index.html` : `${host}/article/${suffix}/`;
     const { data: res } = await got(url);
     const $ = load(res);
-    $('.listline').remove();
-    const list = $('.txtList_01 li')
+    let listPage = $;
+    if (suffix === 'b') {
+        const script = $('script[querydata][url]');
+        const requestUrl = new URL(script.attr('url')!, host).href;
+        const searchParams = JSON.parse(script.attr('querydata')!.replaceAll("'", '"'));
+        const { data } = await got(requestUrl, { searchParams, headers: { referer: url } });
+        listPage = load(data.data.html);
+    }
+    listPage('.listline').remove();
+    const list = listPage('.txtList_01 li')
         .toArray()
+        .slice(0, ctx.req.query('limit') ? Number(ctx.req.query('limit')) : undefined)
         .map((item): DataItem & { link: string } => {
-            const $item = $(item);
+            const $item = listPage(item);
             const date =
                 $item.find('span').length === 0
                     ? $item
@@ -39,7 +48,7 @@ async function handler(ctx) {
                           .match(/((\d{4}-\d{2}-\d{2})(\s\d{2}:\d{2}:\d{2})?)/)![1];
             return {
                 title: $item.find('a').attr('title')!,
-                link: host + $item.find('a').attr('href'),
+                link: new URL($item.find('a').attr('href')!, host).href,
                 pubDate: timezone(parseDate(date, ['YYYY-MM-DD HH:mm:ss', 'YYYY-MM-DD', 'YYYY年M月D']), 8),
             };
         });
@@ -63,7 +72,7 @@ async function handler(ctx) {
                     const { data: res } = await got(iframe);
                     item.description = load(res)('tbody').html();
                 } else {
-                    item.description = $('.art-con').html() || /* xwfb/xwztfbh */ $('.textlive').html();
+                    item.description = $('[ergodic=article]').html() || $('.art-con').html() || /* xwfb/xwztfbh */ $('.textlive').html();
                 }
                 item.pubDate = $('meta[name="PubDate"]').length ? timezone(parseDate($('meta[name="PubDate"]').attr('content')!, 'YYYY-MM-DD HH:mm'), 8) : item.pubDate;
 

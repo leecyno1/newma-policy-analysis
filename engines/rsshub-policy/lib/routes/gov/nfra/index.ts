@@ -4,6 +4,7 @@ import type { Language, Route } from '@/types';
 import cache from '@/utils/cache';
 import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
+import { markPartialPolicyFeed, readPolicyArticles } from '@/utils/policy-request-budget';
 import timezone from '@/utils/timezone';
 
 export const handler = async (ctx) => {
@@ -14,15 +15,13 @@ export const handler = async (ctx) => {
     const apiUrl = new URL(`cn/static/data/DocInfo/SelectDocByItemIdAndChild/data_itemId=${id},pageIndex=1,pageSize=18.json`, rootUrl).href;
     const apiBreadUrl = new URL(`cn/static/data/item/getItemBread/data_itemId=${id}.json`, rootUrl).href;
 
-    const breadResponse = await ofetch(apiBreadUrl);
+    const [breadResponse, response] = await Promise.all([ofetch(apiBreadUrl), ofetch(apiUrl)]);
 
     const item = breadResponse.data.find((b) => String(b.itemId) === id);
 
     const currentUrl = new URL(`cn/view/pages/ItemList.html?itemPId=${item.itemPid}&itemId=${id}&itemUrl=ItemListRightList.html`, rootUrl).href;
 
-    const response = await ofetch(apiUrl);
-
-    let items = response.data.rows.slice(0, limit).map((item) => {
+    const items = response.data.rows.slice(0, limit).map((item) => {
         const title = item.docTitle;
         const description = item.docSubtitle;
         const guid = item.docId;
@@ -44,40 +43,39 @@ export const handler = async (ctx) => {
         };
     });
 
-    items = await Promise.all(
-        items.map((item) =>
-            cache.tryGet(item.link, async () => {
-                const apiDocUrl = new URL(`cn/static/data/DocInfo/SelectByDocId/data_docId=${item.guid}.json`, rootUrl).href;
+    const fetchItem = (item: (typeof items)[number]) =>
+        cache.tryGet(item.link, async () => {
+            const apiDocUrl = new URL(`cn/static/data/DocInfo/SelectByDocId/data_docId=${item.guid}.json`, rootUrl).href;
 
-                const detailResponse = await ofetch(apiDocUrl);
+            const detailResponse = await ofetch(apiDocUrl);
 
-                const data = detailResponse.data;
+            const data = detailResponse.data;
 
-                const $$ = load(data.docClob);
+            const $$ = load(data.docClob);
 
-                const title = data.docTitle;
-                const description = $$('div.Section0').html();
+            const title = data.docTitle;
+            const description = $$('div.Section0').html();
 
-                item.title = title;
-                item.description = description;
-                item.pubDate = timezone(parseDate(data.publishDate), 8);
-                item.category = data.listTwoItem?.[0]?.ItemLvs.map((c) => c.itemName);
-                item.author = data.docSource;
-                item.guid = `cbirc-${item.guid}`;
-                item.id = item.guid;
-                item.content = {
-                    html: description,
-                    text: $$('div.Section0').text(),
-                };
-                item.updated = parseDate(data.docEditdate);
-                item.language = $$('html').prop('lang') || '';
+            item.title = title;
+            item.description = description;
+            item.pubDate = timezone(parseDate(data.publishDate), 8);
+            item.category = data.listTwoItem?.[0]?.ItemLvs.map((c) => c.itemName);
+            item.author = data.docSource;
+            item.guid = `cbirc-${item.guid}`;
+            item.id = item.guid;
+            item.content = {
+                html: description,
+                text: $$('div.Section0').text(),
+            };
+            item.updated = parseDate(data.docEditdate);
+            item.language = $$('html').prop('lang') || '';
 
-                return item;
-            })
-        )
-    );
+            return item;
+        });
 
-    const currentResponse = await ofetch(currentUrl);
+    // Page metadata does not depend on article bodies; share the existing rate limiter.
+    const articles = id === '926' ? readPolicyArticles(items, fetchItem, 'No NFRA policy article completed') : Promise.all(items.map((item) => fetchItem(item)));
+    const [fullItems, currentResponse] = await Promise.all([articles, ofetch(currentUrl)]);
 
     const $ = load(currentResponse);
 
@@ -88,11 +86,15 @@ export const handler = async (ctx) => {
     const imageSrc = $('div.header-left img').prop('src');
     const image = imageSrc ? new URL(imageSrc, rootUrl).href : '';
 
+    if (id === '926') {
+        markPartialPolicyFeed(ctx, fullItems.length, items.length);
+    }
+
     return {
         title: `${$('title').text()} - ${item.itemName}`,
         description: item.desc,
         link: currentUrl,
-        item: items,
+        item: fullItems,
         allowEmpty: true,
         image,
         author: item.type,

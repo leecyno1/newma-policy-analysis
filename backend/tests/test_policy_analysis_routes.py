@@ -74,6 +74,56 @@ def test_policy_dashboard_exposes_calendar_sources_and_levels(tmp_path):
     assert refresh_response.status_code == 200
 
 
+def test_unconfigured_collector_keeps_historical_runs_without_claiming_a_new_attempt(tmp_path):
+    from newma_policy.runtime import Settings
+    from newma_policy.service import OFFICIAL_SOURCES
+
+    database = tmp_path / "policy.db"
+    store = PolicyStore(database)
+    sources = [source for source in OFFICIAL_SOURCES if source["rssHubPath"]]
+    store.record_source_runs(
+        [{"sourceId": source["id"], "status": "ok", "items": 3} for source in sources],
+        "2026-10-28T00:00:00+00:00",
+    )
+    app = create_app(Settings(database_path=database))
+    with TestClient(app) as client:
+        cached = client.get("/api/policy-analysis").json()["collector"]
+        refresh = client.post("/api/policy-analysis/refresh").json()["collector"]
+    assert cached["configured"] is False
+    assert cached["mode"] == "rsshub-cache" and cached["status"] == "not-configured"
+    assert refresh["configured"] is False and refresh["status"] == "not-configured"
+    assert len(refresh["feeds"]) == len(sources)
+    assert all(feed["lastAttemptAt"] == "2026-10-28T00:00:00+00:00" for feed in refresh["feeds"])
+
+
+def test_configured_collector_with_no_history_is_pending_not_unconfigured(tmp_path):
+    from newma_policy.runtime import Settings
+    from newma_policy.service import OFFICIAL_SOURCES
+
+    app = create_app(Settings(database_path=tmp_path / "policy.db",
+                              policy_rsshub_base_url="http://127.0.0.1:65534"))
+    with TestClient(app) as client:
+        collector = client.get("/api/policy-analysis").json()["collector"]
+    assert collector["configured"] is True
+    assert collector["status"] == "pending"
+    assert len(collector["feeds"]) == sum(bool(source["rssHubPath"]) for source in OFFICIAL_SOURCES)
+    assert all(feed["status"] == "pending" for feed in collector["feeds"])
+
+
+def test_obsolete_source_runs_do_not_turn_first_collection_into_a_failure(tmp_path):
+    from newma_policy.runtime import Settings
+
+    database = tmp_path / "policy.db"
+    PolicyStore(database).record_source_runs(
+        [{"sourceId": "retired-source", "status": "ok", "items": 4}], "2026-10-28T00:00:00+00:00"
+    )
+    app = create_app(Settings(database_path=database, policy_rsshub_base_url="http://127.0.0.1:65534"))
+    with TestClient(app) as client:
+        collector = client.get("/api/policy-analysis").json()["collector"]
+    assert collector["configured"] is True and collector["status"] == "pending"
+    assert all(feed["status"] == "pending" for feed in collector["feeds"])
+
+
 def test_policy_assessment_can_be_reviewed_through_api(tmp_path):
     from newma_policy.runtime import Settings
 
@@ -140,9 +190,97 @@ def test_policy_feed_keeps_official_link_and_scores_level():
     assert events[0]["documentType"] == "formal-policy"
 
 
+@pytest.mark.parametrize("published", [
+    "Wed, 07 Oct 2026 23:43:00 GMT",
+    "2026-10-07T23:43:00Z",
+    "2026-10-08T07:43:00+08:00",
+    "2026-10-08",
+])
+def test_policy_feed_uses_chinese_official_publication_date(published):
+    source = {"id": "mofcom", "name": "商务部", "url": "https://www.mofcom.gov.cn/", "categories": ["对外经贸"]}
+    events = parse_policy_feed(f"""<rss><channel><item>
+      <title>商务部办公厅关于做好2027年度汽车和摩托车出口许可申报工作的通知</title>
+      <link>https://www.mofcom.gov.cn/policy/1.html</link>
+      <pubDate>{published}</pubDate>
+    </item></channel></rss>""", source)
+    assert events[0]["date"] == "2026-10-08"
+
+
+def test_statistics_https_refresh_keeps_existing_record_and_review(tmp_path):
+    source = {"id": "stats", "name": "国家统计局", "url": "https://www.stats.gov.cn/", "categories": ["宏观数据"]}
+
+    def event(scheme, article="same"):
+        return parse_policy_feed(f"""<rss><channel><item>
+          <title>国家统计局解读工业生产数据</title>
+          <link>{scheme}://www.stats.gov.cn/sj/sjjd/{article}.html</link>
+          <pubDate>2026-10-27</pubDate><description>工业增加值增长情况</description>
+        </item></channel></rss>""", source)[0]
+
+    previous = event("http")
+    store = PolicyStore(tmp_path / "stats.db")
+    store.upsert_events([previous])
+    first_seen = store.list_events()[0]["firstSeenAt"]
+    store.review_assessment(previous["id"], 2, "已核实工业生产口径")
+    current = event("https")
+    store.upsert_events([current])
+    persisted = store.list_events()
+    assert len(persisted) == 1
+    assert persisted[0]["id"] == previous["id"] == current["id"]
+    assert persisted[0]["sourceUrl"].startswith("https://")
+    assert persisted[0]["firstSeenAt"] == first_seen
+    assert persisted[0]["assessmentStatus"] == "reviewed"
+    assert any("已核实工业生产口径" in item for item in persisted[0]["rationale"])
+    assert event("https", "different")["id"] != current["id"]
+
+
 def test_general_government_news_is_not_treated_as_policy():
     assert not is_policy_document("某同志遗体火化", "政务新闻", "gov")
     assert is_policy_document("国务院关于印发人工智能行动方案的通知", "政策原文", "gov")
+
+
+@pytest.mark.parametrize("xml", [
+    "<html><body>upstream error</body></html>",
+    "<rss><channel><item><title>政策通知</title><link>https://example.com/1</link><pubDate>2026-10-22</pubDate></item></channel></rss>",
+    "<rss><channel><item><title>政策通知</title><link>https://www.gov.cn/1</link></item></channel></rss>",
+])
+def test_policy_feed_rejects_error_pages_and_unusable_entries(xml):
+    source = {"id": "gov", "name": "中国政府网", "url": "https://www.gov.cn/", "categories": ["综合"]}
+    with pytest.raises(ValueError):
+        parse_policy_feed(xml, source)
+
+
+def test_valid_feed_without_policy_matches_is_not_a_collection_failure():
+    source = {"id": "gov", "name": "中国政府网", "url": "https://www.gov.cn/", "categories": ["综合"]}
+    xml = "<rss><channel><item><title>普通政务新闻</title><link>https://www.gov.cn/1</link><pubDate>2026-10-22</pubDate></item></channel></rss>"
+    assert parse_policy_feed(xml, source) == []
+    assert parse_policy_feed("<rss><channel /></rss>", source) == []
+
+
+@pytest.mark.parametrize("title", [
+    "国务院关于《国家残疾预防行动计划（2026—2030年）》的批复",
+    "国务院办公厅转发文化和旅游部等部门《关于促进房车消费的若干措施》的通知",
+    "国务院办公厅关于进一步加强烟花爆竹全链条安全监管的意见",
+])
+def test_issuing_authority_is_not_evidence_of_cross_market_impact(title):
+    level, _, rationale = assess_policy(title)
+    assert level == 2
+    assert any("不等于" in item for item in rationale)
+
+
+def test_honour_decisions_do_not_become_investment_policy_signals():
+    title = "中共中央 国务院 中央军委关于给张陆颁发二级航天功勋奖章、授予英雄航天员荣誉称号的决定"
+    assert not is_policy_document(title, "", "gov")
+    assert is_policy_document("国务院关于国家荣誉称号管理办法的通知", "", "gov")
+
+
+@pytest.mark.parametrize("title", [
+    "中国人民银行宣布降低存款准备金率",
+    "财政部发布特别国债发行安排",
+    "中共中央 国务院关于发展新质生产力的意见",
+    "中办国办关于推动科技创新和产业创新深度融合的意见",
+])
+def test_explicit_market_scope_retains_strategic_policy_candidates(title):
+    assert assess_policy(title)[0] == 3
 
 
 def test_policy_assessment_does_not_treat_every_decision_as_strategic():
@@ -184,6 +322,22 @@ def test_policy_summary_is_plain_text():
     assert clean_policy_text("<p>支持 <b>科技创新</b></p><table><tr><td>扩大投资</td></tr></table>") == (
         "支持 科技创新 扩大投资"
     )
+
+
+def test_policy_summary_ignores_embedded_styles_scripts_and_word_metadata():
+    assert clean_policy_text(
+        '<html><head><title>网页标题</title><style>@font-face {font-family: Calibri;}</style></head>'
+        '<body><script>window.track("降准");</script><p>商务部决定发起反倾销调查。</p>'
+        '<template><div>非正文模板</div></template><p>调查期限以公告为准。</p></body></html>'
+    ) == "商务部决定发起反倾销调查。 调查期限以公告为准。"
+
+
+def test_policy_summary_preserves_inline_dates_and_percentages():
+    assert clean_policy_text(
+        '<p>公示期为<span>202</span><b>6</b>年10月<span>2</span><span>1</span>日。'
+        '税率<span>1</span><em>0</em><span>.5</span>%。</p>'
+        '<p>下一段<br>截止日期</p><table><tr><td>数量</td><td>12吨</td></tr></table>'
+    ) == '公示期为2026年10月21日。税率10.5%。 下一段 截止日期 数量 12吨'
 
 
 def test_statistics_source_keeps_macro_category():
@@ -232,6 +386,57 @@ async def test_policy_collector_reports_failed_sources_without_hiding_success():
     assert len(events) == 1
     assert status["status"] == "degraded"
     assert [item["status"] for item in status["feeds"]] == ["ok", "failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure, expected", [
+    ("timeout", "请求超时"), ("connect", "连接失败"),
+    ("http", "HTTP 503"), ("format", "格式无效"),
+])
+async def test_collection_failure_is_explainable_and_survives_reread(tmp_path, failure, expected):
+    source = {"id": "pbc", "name": "央行", "url": "https://www.pbc.gov.cn",
+              "categories": ["货币政策"], "rssHubPath": "/pbc"}
+
+    def handler(request):
+        if failure == "timeout":
+            raise httpx.ReadTimeout("", request=request)
+        if failure == "connect":
+            raise httpx.ConnectError("internal-secret", request=request)
+        if failure == "http":
+            return httpx.Response(503, text="internal-secret")
+        return httpx.Response(200, text="<html>internal-secret</html>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        events, result = await collect_policy_feeds([source], "http://private-internal", 1, client)
+    assert not events and result["status"] == "unavailable"
+    feed = result["feeds"][0]
+    assert expected in feed["reason"]
+    assert "internal-secret" not in feed["reason"] and "private-internal" not in feed["reason"]
+    store = PolicyStore(tmp_path / "policy.db")
+    store.record_source_runs([{"sourceId": "pbc", "status": "ok", "items": 3}], "2026-10-26T08:00:00Z")
+    store.record_source_runs([feed], result["collectedAt"])
+    reread = store.source_runs()["pbc"]
+    assert reread["reason"] == feed["reason"]
+    assert reread["lastSuccessAt"] == "2026-10-26T08:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_government_fallback_failure_explains_both_paths():
+    source = {"id": "gov", "name": "政府网", "url": "https://www.gov.cn",
+              "categories": ["综合"], "rssHubPath": "/gov"}
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if request.url.host == "www.gov.cn":
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        _, result = await collect_policy_feeds([source], "http://rsshub.local", 1, client)
+    reason = result["feeds"][0]["reason"]
+    assert "HTTP 503" in reason and "官方目录" in reason and "请求超时" in reason
+    assert len(calls) == 2
 
 
 def test_policy_store_preserves_events_and_source_success_across_failures(tmp_path):

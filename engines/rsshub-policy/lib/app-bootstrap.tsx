@@ -13,6 +13,7 @@ import header from '@/middleware/header';
 import honeybadger from '@/middleware/honeybadger';
 import mLogger from '@/middleware/logger';
 import parameter from '@/middleware/parameter';
+import policyBudget from '@/middleware/policy-budget';
 import sentry from '@/middleware/sentry';
 import template from '@/middleware/template';
 import trace from '@/middleware/trace';
@@ -47,6 +48,7 @@ app.use(debug);
 app.use(template);
 app.use(header);
 app.use(antiHotlink);
+app.use('/gov/*', policyBudget);
 app.use(parameter);
 app.use(cache);
 

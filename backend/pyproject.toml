@@ -17,8 +17,11 @@ newma-policy = "newma_policy.app:main"
 [tool.hatch.build.targets.wheel]
 packages = ["newma_policy"]
 
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "newma_policy/**/*.py" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "newma_policy/**/*.py" }, { file = "hatch_build.py" }, { file = "release_build.py" }, { git = { commit = true } }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
